@@ -7,6 +7,92 @@ function baseName(name) {
   return String(name).replace(/\s*\(.*?\)\s*/g, "").trim();
 }
 
+function clampByte(value) {
+  return Math.max(0, Math.min(255, Math.round(value)));
+}
+
+function mixRgb(a, b, t) {
+  return [
+    clampByte(a[0] + (b[0] - a[0]) * t),
+    clampByte(a[1] + (b[1] - a[1]) * t),
+    clampByte(a[2] + (b[2] - a[2]) * t),
+  ];
+}
+
+function rgbToCss(rgb) {
+  return `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`;
+}
+
+function loadImage(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Image failed to load"));
+    img.src = url;
+  });
+}
+
+async function extractPaletteFromImage(url) {
+  const img = await loadImage(url);
+  if (!img.naturalWidth || !img.naturalHeight) throw new Error("Invalid image");
+
+  const canvas = document.createElement("canvas");
+  canvas.width = 40;
+  canvas.height = 40;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) throw new Error("Canvas context unavailable");
+
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  let count = 0;
+  let bestScore = -1;
+  let best = [255, 177, 31];
+
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    const a = data[i + 3];
+    if (a < 120) continue;
+
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const sat = max === 0 ? 0 : (max - min) / max;
+    const bright = (r + g + b) / 3;
+    if (bright < 28) continue;
+
+    sumR += r;
+    sumG += g;
+    sumB += b;
+    count += 1;
+
+    const score = sat * 1.7 + bright / 255;
+    if (score > bestScore) {
+      bestScore = score;
+      best = [r, g, b];
+    }
+  }
+
+  const avg = count > 0 ? [sumR / count, sumG / count, sumB / count] : best;
+  const primary = mixRgb(best, avg, 0.35);
+  const accent = mixRgb(primary, [255, 255, 255], 0.12);
+  const accentSoft = mixRgb(primary, [255, 255, 255], 0.42);
+  const accent2 = mixRgb(primary, [48, 228, 255], 0.42);
+  const glow = mixRgb(primary, [10, 20, 35], 0.45);
+
+  return {
+    accent: rgbToCss(accent),
+    accentSoft: rgbToCss(accentSoft),
+    accent2: rgbToCss(accent2),
+    glow: rgbToCss(glow),
+  };
+}
+
 function App() {
   const audioRef = useRef(null);
   const [aliens, setAliens] = useState([]);
@@ -15,6 +101,7 @@ function App() {
   const [search, setSearch] = useState("");
   const [series, setSeries] = useState("All");
   const [activeSlug, setActiveSlug] = useState(null);
+  const [loadError, setLoadError] = useState("");
   const [modalOpen, setModalOpen] = useState(false);
   const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [audioPlaying, setAudioPlaying] = useState(true);
@@ -35,11 +122,17 @@ function App() {
           fetch(`${API_BASE}/api/aliens?limit=5000`),
           fetch(`${API_BASE}/api/meta`),
         ]);
+        if (!aliensRes.ok || !metaRes.ok) {
+          throw new Error("Backend API did not respond correctly");
+        }
         const aliensJson = await aliensRes.json();
         const metaJson = await metaRes.json();
 
         setAliens(aliensJson.items || []);
         setMeta(metaJson);
+        setLoadError("");
+      } catch (error) {
+        setLoadError("Could not load API data. Ensure backend is running on port 4000.");
       } finally {
         setLoading(false);
       }
@@ -111,6 +204,32 @@ function App() {
     if (!activeSlug) return filtered[0] || null;
     return filtered.find((item) => item.slug === activeSlug) || filtered[0] || null;
   }, [filtered, activeSlug]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (!activeAlien?.image_url) return;
+    let disposed = false;
+
+    extractPaletteFromImage(`${API_BASE}${activeAlien.image_url}`)
+      .then((palette) => {
+        if (disposed) return;
+        root.style.setProperty("--dynamic-accent", palette.accent);
+        root.style.setProperty("--dynamic-accent-soft", palette.accentSoft);
+        root.style.setProperty("--dynamic-accent-2", palette.accent2);
+        root.style.setProperty("--dynamic-glow", palette.glow);
+      })
+      .catch(() => {
+        if (disposed) return;
+        root.style.setProperty("--dynamic-accent", "rgb(255, 177, 31)");
+        root.style.setProperty("--dynamic-accent-soft", "rgb(255, 214, 155)");
+        root.style.setProperty("--dynamic-accent-2", "rgb(48, 228, 255)");
+        root.style.setProperty("--dynamic-glow", "rgba(48, 228, 255, 0.26)");
+      });
+
+    return () => {
+      disposed = true;
+    };
+  }, [activeAlien]);
 
   const activeIndex = useMemo(
     () => filtered.findIndex((item) => item.slug === activeAlien?.slug),
@@ -243,6 +362,8 @@ function App() {
           </article>
         ))}
       </section>
+
+      {loadError ? <p className="status error">{loadError}</p> : null}
 
       {loading ? (
         <p className="status">Loading archive...</p>
